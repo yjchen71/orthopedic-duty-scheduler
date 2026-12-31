@@ -959,7 +959,7 @@ function buildNov2026Schedule() {
 // replies table: (month 'YYYY-MM', doctor_name) -> off_days[], prefer_days[]
 // Doctors (anonymous) write through the submit_reply RPC; the secretary signs in
 // with Supabase Auth and reads/writes tables directly (see supabase/schema.sql).
-const APP_VERSION = '2026-12-31-boundary';
+const APP_VERSION = '2026-12-31-prevlast';
 const sb = window.supabase.createClient(window.APP_CONFIG.SUPABASE_URL, window.APP_CONFIG.SUPABASE_ANON_KEY);
 let dbReplies = {};          // { name: { offDays, preferDays, submittedAt } }
 let _isSecretary = false;
@@ -2699,6 +2699,20 @@ function showAutoScheduleDialog(year, month, daysInMonth, key) {
             !r4.labels.length ? '沒有可參考的班表（2026/11 以前不列入參考）'
             : `已參考 ${r4.labels.join('、')}；${who.length ? '前兩個月 ER 有 4 班者：' + who.map(([n, ms]) => `${n}（${ms.join('、')}）`).join('、') + '，本月優先排在較少的一檔' : '沒有人出現 4 班'}`}</div>`;
         })()}
+        ${(() => {
+          const bd = getBoundary(year, month);
+          if (bd.prevSource === 'schedule') return `<div class="info-box" style="font-size:12px;line-height:1.7">📌 <strong>上個月最後一天（${bd.prevLabel}）</strong>：ER ${bd.prev.ER || '—'}${bd.prev.Ward ? '、Ward ' + bd.prev.Ward : ''}（取自已儲存的班表，本月 1 號會避開連續值班）</div>`;
+          const man = state.secretarySettings?.prevLast?.[`${year}-${month}`] || {};
+          const opt = (list, cur) => `<option value="">（無／不確定）</option>` + list.map(n => `<option value="${n}" ${cur === n ? 'selected' : ''}>${n}</option>`).join('');
+          return `<div>
+            <div class="form-label">上個月最後一天（${bd.prevLabel}）的值班者 <span style="font-weight:400;color:var(--fg3)">（選填，本月 1 號會避開連續值班）</span></div>
+            <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;font-size:13px">
+              <label>ER <select id="prevlast-er" style="padding:4px 8px">${opt(state.staff.map(s => s.id), man.ER)}</select></label>
+              <label>Ward <select id="prevlast-ward" style="padding:4px 8px">${opt(WARD_STAFF, man.Ward)}</select></label>
+            </div>
+            <div style="font-size:11px;color:var(--fg3);margin-top:4px">這個月沒有可參考的上月班表時才需要填寫（例如 12/1 對 11/30）。Ward 日的 ER 與 Ward 是同一人，只選 Ward 即可。</div>
+          </div>`;
+        })()}
         <div class="info-box" style="font-size:12px;line-height:1.7">
           <strong>排班規則：</strong><br>
           <u>硬性</u>　R1 預假不排班　R2 人員資格　R3 每天一位 ER，Trauma／Ward 日 ER 同一人　R4 秘書指定優先　R5 不連續值 Ward<br>
@@ -2868,9 +2882,15 @@ function getBoundary(year, month) {
   const out = {prev: {}, next: {}, prevLabel: '', nextLabel: ''};
   let py = year, pm = month - 1; if (pm < 1) { pm = 12; py--; }
   let ny = year, nm = month + 1; if (nm > 12) { nm = 1; ny++; }
+  const lastPrev = new Date(py, pm, 0).getDate();
+  out.prevLabel = `${pm}/${lastPrev}`; out.prevSource = '';
   if (py * 100 + pm >= REF_START) {
-    const sc = state.schedule?.[`${py}-${pm}`], last = new Date(py, pm, 0).getDate();
-    if (sc?.[last]) { out.prev = {ER: sc[last].ER, Ward: sc[last].Ward}; out.prevLabel = `${pm}/${last}`; }
+    const sc = state.schedule?.[`${py}-${pm}`];
+    if (sc?.[lastPrev]) { out.prev = {ER: sc[lastPrev].ER, Ward: sc[lastPrev].Ward}; out.prevSource = 'schedule'; }
+  }
+  if (!out.prev.ER && !out.prev.Ward) {      // no usable saved schedule: use what the secretary typed in (e.g. for 12/1 vs 11/30)
+    const man = state.secretarySettings?.prevLast?.[`${year}-${month}`];
+    if (man && (man.ER || man.Ward)) { out.prev = {ER: man.ER || man.Ward, Ward: man.Ward}; out.prevSource = 'manual'; }
   }
   const sn = state.schedule?.[`${ny}-${nm}`];
   if (sn?.[1] && ny * 100 + nm >= REF_START) { out.next = {ER: sn[1].ER, Ward: sn[1].Ward}; out.nextLabel = `${nm}/1`; }
@@ -3101,6 +3121,15 @@ function executeAutoSchedule(year, month, daysInMonth, key, opts) {
   const autoInputs = {wardRaw, wardDaysCount};
   const off = new Set(opts?.disabled || []);   // rules the secretary has chosen to give up
   const recent4 = getRecent4(year, month).names;   // R14: had 4 ER shifts in the previous two months
+  if (!opts) {                                     // dialog path: remember what was typed for the previous month's last day
+    const erSel = document.getElementById('prevlast-er'), wdSel = document.getElementById('prevlast-ward');
+    if (erSel || wdSel) {
+      const ssx = state.secretarySettings;
+      if (!ssx.prevLast) ssx.prevLast = {};
+      ssx.prevLast[`${year}-${month}`] = {ER: erSel?.value || '', Ward: wdSel?.value || ''};
+      saveState();
+    }
+  }
   const bnd = getBoundary(year, month);            // R5/R6 across the month boundary
   let consecLeft = off.has('R6') ? Infinity : allowConsec;   // back-to-back ER shifts we may still hand out (R6)
   const errEl = document.getElementById('schedule-error') || {style: {}};
@@ -3207,6 +3236,11 @@ function executeAutoSchedule(year, month, daysInMonth, key, opts) {
     // R5 across months: whoever had Ward on the previous month's last day cannot take day 1 (and the mirror image at month end)
     if (bnd.prev.Ward && offMap[bnd.prev.Ward]) offMap[bnd.prev.Ward].add(1);
     if (bnd.next.Ward && offMap[bnd.next.Ward]) offMap[bnd.next.Ward].add(daysInMonth);
+    // A Ward day carries the same person into ER, so someone who had ER across the boundary cannot take that Ward day either (R6)
+    if (!off.has('R6')) {
+      if (bnd.prev.ER && offMap[bnd.prev.ER]) offMap[bnd.prev.ER].add(1);
+      if (bnd.next.ER && offMap[bnd.next.ER]) offMap[bnd.next.ER].add(daysInMonth);
+    }
 
     // Count ward shifts per person so far
     const wardCount = {};
