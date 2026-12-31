@@ -959,7 +959,7 @@ function buildNov2026Schedule() {
 // replies table: (month 'YYYY-MM', doctor_name) -> off_days[], prefer_days[]
 // Doctors (anonymous) write through the submit_reply RPC; the secretary signs in
 // with Supabase Auth and reads/writes tables directly (see supabase/schema.sql).
-const APP_VERSION = '2026-12-31-prevlast';
+const APP_VERSION = '2026-12-31-r15';
 const sb = window.supabase.createClient(window.APP_CONFIG.SUPABASE_URL, window.APP_CONFIG.SUPABASE_ANON_KEY);
 let dbReplies = {};          // { name: { offDays, preferDays, submittedAt } }
 let _isSecretary = false;
@@ -2394,7 +2394,12 @@ function renderSchedule() {
   const isEmptySlot = (d, shift) => hasSched && !(sched[d]?.[shift]) &&
     (shift === 'ER' || (shift === 'Ward' && wardExpected.includes(d)) || (shift === 'Trauma' && traumaExpected.includes(d)));
   const emptySlots = [];
-  for (let d = 1; d <= daysInMonth; d++) SHIFTS.forEach(sh => { if (isEmptySlot(d, sh)) emptySlots.push(`${month}/${d} ${sh}`); });
+  const wardInStaff = WARD_STAFF.filter(n => state.staff.some(s => s.id === n));
+  const isDrawDay = (d, shift) => {                // everybody who could take this shift is on pre-leave → the secretary draws lots
+    const offOn = n => (getReplies()[n]?.offDays || []).includes(d);
+    return shift === 'ER' ? (state.staff.length > 0 && state.staff.every(s => offOn(s.id))) : shift === 'Ward' ? (wardInStaff.length > 0 && wardInStaff.every(offOn)) : false;
+  };
+  for (let d = 1; d <= daysInMonth; d++) SHIFTS.forEach(sh => { if (isEmptySlot(d, sh)) emptySlots.push(`${month}/${d} ${sh}${isDrawDay(d, sh) ? '（全員預假，待抽籤）' : ''}`); });
   document.getElementById('topbar-actions').innerHTML = `
     ${hasSched ? `<button class="btn btn-secondary" onclick="exportScheduleXlsx()">📥 匯出 Excel</button>
     <button class="btn btn-secondary" onclick="exportScheduleToGoogleSheets()">📊 匯出到 Google 試算表</button>` : ''}
@@ -2542,7 +2547,7 @@ function renderSchedule() {
                       <span>${assigned}</span>
                       <button class="remove-btn" onclick="event.stopPropagation();removeSlot(${d},'${shift}')">✕</button>
                     </div>` : (isEmptySlot(d, shift)
-                      ? `<button class="empty-slot" onclick="openSlotEdit(${d},'${shift}')" title="空班：點擊指派">⚠ 空班</button>`
+                      ? `<button class="empty-slot" onclick="openSlotEdit(${d},'${shift}')" title="${isDrawDay(d, shift) ? '全部醫師都預假：請抽籤後手動指派' : '空班：點擊指派'}">${isDrawDay(d, shift) ? '⚠ 待抽籤' : '⚠ 空班'}</button>`
                       : `<button class="add-slot-btn" onclick="openSlotEdit(${d},'${shift}')">+</button>`)}
                   </td>`;
                 }).join('')}
@@ -2627,34 +2632,6 @@ function runAutoSchedule() {
   const daysInMonth = new Date(year, month, 0).getDate();
   const key = getScheduleKey();
 
-  // Pre-check: any day on which every doctor has marked off? Warn BEFORE scheduling.
-  const noOneDays = [];
-  const fx = state.secretarySettings?.fixedAssign?.[key] || {};
-  const covered = d => fx.er?.[d] || fx.ward?.[d] || fx.trauma?.[d] || state.secretarySettings?.traumaPreset?.[key]?.[d];   // a designated person already covers this day
-  for (let d = 1; d <= daysInMonth; d++) {
-    if (!covered(d) && state.staff.every(s => (getReplies()[s.id]?.offDays || []).includes(d))) noOneDays.push(d);
-  }
-  if (noOneDays.length) {
-    const ov = document.createElement('div');
-    ov.className = 'modal-overlay';
-    ov.innerHTML = `
-      <div class="modal" style="max-width:460px;width:92vw">
-        <div class="modal-header" style="background:var(--danger);color:#fff"><h3>🚫 有日期全部醫師都預假</h3></div>
-        <div class="modal-body">
-          <p style="font-size:14px;margin-bottom:12px">以下日期所有醫師都登記不能值班，排班後這些天一定會是空班：</p>
-          ${noOneDays.map(d => `<div style="background:var(--surface2);border-left:4px solid var(--danger);padding:10px 14px;border-radius:4px;margin-bottom:8px;font-size:13px;font-weight:600">${month}/${d}(${DOW[new Date(year, month - 1, d).getDay()]})</div>`).join('')}
-          <p style="font-size:13px;color:var(--fg3);margin-top:12px">建議：先請至少一位醫師釋出這些日期的預假（可在「回覆狀況」頁修改），再執行自動排班。</p>
-        </div>
-        <div class="modal-footer" style="display:flex;gap:10px">
-          <button class="btn btn-secondary" style="flex:1" onclick="this.closest('.modal-overlay').remove()">取消，先去處理</button>
-          <button class="btn btn-primary" style="flex:1" id="noone-continue">仍要繼續排班</button>
-        </div>
-      </div>`;
-    document.body.appendChild(ov);
-    ov.querySelector('#noone-continue').onclick = () => { ov.remove(); showAutoScheduleDialog(year, month, daysInMonth, key); };
-    return;
-  }
-
   // Show input dialog for Trauma days
   showAutoScheduleDialog(year, month, daysInMonth, key);
 }
@@ -2675,10 +2652,10 @@ function showAutoScheduleDialog(year, month, daysInMonth, key) {
     if (availCount === 0) allUnavailDays.push(d);
   }
   const warnHTML = allUnavailDays.length > 0 ? `
-    <div style="background:var(--danger-light);border:1.5px solid var(--danger);border-radius:var(--radius-sm);padding:12px 14px;font-size:13px;color:var(--danger)">
-      ⚠️ <strong>警告：以下日期所有人員均無法值班！</strong><br>
+    <div style="background:var(--accent-light);border:1.5px solid var(--accent);border-radius:var(--radius-sm);padding:12px 14px;font-size:13px;color:var(--accent-dark, var(--fg))">
+      📝 <strong>以下日期所有人員都預假</strong><br>
       <span style="font-size:12px">${allUnavailDays.map(d=>{const dw=new Date(year,month-1,d).getDay();return `${month}/${d}(${DOW[dw]})`;}).join('、')}</span><br>
-      <span style="font-size:12px">排班後這些天將出現空班，建議先請相關人員修改填寫。</span>
+      <span style="font-size:12px">這些天會留空班（紅色標示），請抽籤決定後在「排班管理」手動指派。</span>
     </div>` : '';
 
   document.getElementById('auto-dialog')?.remove();
@@ -2700,6 +2677,12 @@ function showAutoScheduleDialog(year, month, daysInMonth, key) {
             : `已參考 ${r4.labels.join('、')}；${who.length ? '前兩個月 ER 有 4 班者：' + who.map(([n, ms]) => `${n}（${ms.join('、')}）`).join('、') + '，本月優先排在較少的一檔' : '沒有人出現 4 班'}`}</div>`;
         })()}
         ${(() => {
+          const pw = getPrevWard2(year, month);
+          return `<div class="info-box" style="font-size:12px;line-height:1.7">📌 <strong>參考前一個月 Ward（R15）</strong>：${
+            !pw.label ? '沒有可參考的班表（2026/11 以前不列入參考）'
+            : `已參考 ${pw.label}；${pw.names.length ? '上個月 Ward 兩班者：' + pw.names.join('、') + '，本月優先只排 1 班 Ward' : '沒有人是 Ward 兩班'}`}</div>`;
+        })()}
+        ${(() => {
           const bd = getBoundary(year, month);
           if (bd.prevSource === 'schedule') return `<div class="info-box" style="font-size:12px;line-height:1.7">📌 <strong>上個月最後一天（${bd.prevLabel}）</strong>：ER ${bd.prev.ER || '—'}${bd.prev.Ward ? '、Ward ' + bd.prev.Ward : ''}（取自已儲存的班表，本月 1 號會避開連續值班）</div>`;
           const man = state.secretarySettings?.prevLast?.[`${year}-${month}`] || {};
@@ -2716,7 +2699,7 @@ function showAutoScheduleDialog(year, month, daysInMonth, key) {
         <div class="info-box" style="font-size:12px;line-height:1.7">
           <strong>排班規則：</strong><br>
           <u>硬性</u>　R1 預假不排班　R2 人員資格　R3 每天一位 ER，Trauma／Ward 日 ER 同一人　R4 秘書指定優先　R5 不連續值 Ward<br>
-          <u>可放棄</u>　R6 不連續值 ER　R7 ER 總班數（二月 2～3、其他月 3～4）　R8 Ward 每人 1～2 班　R9 Ward 兩班者皆平日　R10 ER 假日班差距 ≤1　R11 假日 ER 2 班者總班數為較少一檔　R13 總班數多者，假日 ER 優先給總班數少者　R14 前兩個月 ER 4 班者本月優先排較少一檔<br>
+          <u>可放棄</u>　R6 不連續值 ER　R7 ER 總班數（二月 2～3、其他月 3～4）　R8 Ward 每人 1～2 班　R9 Ward 兩班者皆平日　R10 ER 假日班差距 ≤1　R11 假日 ER 2 班者總班數為較少一檔　R13 總班數多者，假日 ER 優先給總班數少者　R14 前兩個月 ER 4 班者本月優先排較少一檔　R15 上個月 Ward 2 班者本月優先 1 班<br>
           <span style="color:var(--fg3)">排不出班時，可在結果視窗選擇放棄哪一條規則後重排。</span>
         </div>
 
@@ -2876,6 +2859,17 @@ function getRecent4(year, month) {
   return {labels, names};
 }
 
+// R15: who had 2 (or more) Ward shifts in the previous month? (same cut-off as R14)
+function getPrevWard2(year, month) {
+  let y = year, m = month - 1; if (m < 1) { m = 12; y--; }
+  if (y * 100 + m < REF_START) return {label: '', names: []};
+  const sc = state.schedule?.[`${y}-${m}`];
+  if (!sc || !Object.keys(sc).length) return {label: '', names: []};
+  const cnt = {};
+  Object.values(sc).forEach(x => { if (x?.Ward) cnt[x.Ward] = (cnt[x.Ward] || 0) + 1; });
+  return {label: `${y}/${String(m).padStart(2, '0')}`, names: Object.keys(cnt).filter(n => cnt[n] >= 2)};
+}
+
 // Month boundary: who worked on the last day of the previous month / the first day of the next one?
 // (so nobody ends up with back-to-back ER or Ward duty across two months). Same cut-off as R14.
 function getBoundary(year, month) {
@@ -2913,9 +2907,10 @@ const RULE_NAMES = {
   R12: '醫師「期待值班」日期（加分）',
   R13: 'ER 總班數較多的人，ER 假日班優先給總班數較少的人',
   R14: '前兩個月 ER 有 4 班者，本月優先排在較少的一檔（非二月 3 班；二月 2 班）。2026/11（含）以前不列入參考',
+  R15: '前一個月 Ward 有 2 班者，本月優先只排 1 班 Ward。2026/11（含）以前不列入參考',
 };
 // Rules the secretary may choose to give up when a complete schedule is not possible (R2–R5 are never droppable)
-const DROPPABLE_RULES = ['R1', 'R6', 'R7', 'R8', 'R9', 'R10', 'R11', 'R13', 'R14'];
+const DROPPABLE_RULES = ['R1', 'R6', 'R7', 'R8', 'R9', 'R10', 'R11', 'R13', 'R14', 'R15'];
 const RULE_DROP_NOTE = {
   R1: '無人可排的日子，改排給預假的人',
   R6: '允許同一人連續兩天值 ER（只在排不出來時才使用）',
@@ -2926,6 +2921,7 @@ const RULE_DROP_NOTE = {
   R11: '不再要求假日 ER 2 班者落在較少的一檔',
   R13: '不再要求假日 ER 班依總班數由少到多分配',
   R14: '不再參考前兩個月的班數',
+  R15: '不再參考上個月的 Ward 班數',
 };
 
 // Rule R13: whoever has more ER shifts in total should not have more holiday ER shifts than someone with fewer.
@@ -3009,12 +3005,13 @@ function lowerTierForHoliday2(sched, movable, people, offMap, load, daysOf, isHo
 
 // Checks a finished schedule against the rules (skipping rules the secretary has given up).
 function evaluateRules(sched, c) {
-  const {year, month, daysInMonth, off, isHol, offOf, fixed, wardExpected, traumaExpected, names, wardStaff, wanted = {}, recent4 = {}, boundary = {prev: {}, next: {}}} = c;
-  const ev = {emptyER: [], emptyWard: [], emptyTrauma: [], violations: []};
+  const {year, month, daysInMonth, off, isHol, offOf, fixed, wardExpected, traumaExpected, names, wardStaff, wanted = {}, recent4 = {}, prevWard2 = {names: []}, boundary = {prev: {}, next: {}}} = c;
+  const ev = {emptyER: [], emptyWard: [], emptyTrauma: [], restER: [], restWard: [], violations: []};
   const dl = d => `${month}/${d}(${DOW[new Date(year, month - 1, d).getDay()]})`;
   for (let d = 1; d <= daysInMonth; d++) {
-    if (!sched[d]?.ER) ev.emptyER.push(d);
-    if (wardExpected.includes(d) && !sched[d]?.Ward) ev.emptyWard.push(d);
+    // Days on which every doctor (every Ward doctor) is on pre-leave are expected to stay empty: the secretary draws lots by hand
+    if (!sched[d]?.ER) (names.length && names.every(n => offOf(n, d)) ? ev.restER : ev.emptyER).push(d);
+    if (wardExpected.includes(d) && !sched[d]?.Ward) (wardStaff.length && wardStaff.every(n => offOf(n, d)) ? ev.restWard : ev.emptyWard).push(d);
     if (traumaExpected.includes(d) && !sched[d]?.Trauma) ev.emptyTrauma.push(d);
   }
   const days = Array.from({length: daysInMonth}, (_, i) => i + 1);
@@ -3064,6 +3061,12 @@ function evaluateRules(sched, c) {
       r13.push(`${A}（ER ${cnt('ER', A)} 班、假日 ${hcnt('ER', A)} 班）比 ${B}（ER ${cnt('ER', B)} 班、假日 ${hcnt('ER', B)} 班）總班數多、假日班卻不少`);
   }));
   add('R13', r13);
+  if (hasWard && prevWard2.names.length) {
+    const P = prevWard2.names.filter(n => wardStaff.includes(n)), Wtot = days.filter(d => sched[d]?.Ward).length;
+    const forced = Math.max(0, Wtot - P.length - 2 * (wardStaff.length - P.length));   // how many of them cannot avoid a 2nd shift
+    const got2 = P.filter(n => cnt('Ward', n) >= 2);
+    if (got2.length > forced) add('R15', got2.map(n => `${n}：${prevWard2.label} 已有 Ward 2 班，本月仍有 ${cnt('Ward', n)} 班`));
+  }
   add('R14', names.filter(n => recent4[n] && cnt('ER', n) > lo).map(n => `${n}：${recent4[n].join('、')} 已有 ER 4 班，本月仍有 ${cnt('ER', n)} 班（優先應為 ${lo} 班）`));
   add('R11', names.filter(n => hcnt('ER', n) >= 2 && cnt('ER', n) > lo).map(n => `${n}：假日 ER ${hcnt('ER', n)} 班，ER 總班數 ${cnt('ER', n)} 班（應為 ${lo} 班）`));
   return ev;
@@ -3074,6 +3077,7 @@ function evaluateRules(sched, c) {
 // R5 (no back-to-back Ward days) is always enforced. When R1 is given up, off days are allowed but the search
 // minimises how many are used. Returns {day: person} or null if impossible under these constraints.
 function solveWardDays(days, fixed, persons, offMap, prefer, isHol, opt) {
+  const prev2 = opt.prev2 || new Set();       // R15: soft — a 2nd Ward shift for these people costs 1 (an off day costs 1000)
   const assign = {}, mine = {};
   persons.forEach(p => { mine[p] = []; });
   Object.entries(fixed).forEach(([d, p]) => { if (mine[p]) mine[p].push(+d); });
@@ -3099,13 +3103,14 @@ function solveWardDays(days, fixed, persons, offMap, prefer, isHol, opt) {
     if (opt.r8 && persons.reduce((a, p) => a + Math.max(0, 2 - mine[p].length), 0) < remaining) return;
     if (needMin && persons.filter(p => mine[p].length === 0).length > remaining) return;
     const d = days[i];
+    const pri = p => mine[p].length * 2 + (prev2.has(p) && mine[p].length >= 1 ? 1 : 0);
     const cands = persons.filter(p => ok(p, d)).sort((a, b) =>
-      (mine[a].length - mine[b].length) ||
+      (pri(a) - pri(b)) ||
       (isHol(d) ? holCnt(a) - holCnt(b) : 0) ||
       ((prefer[a]?.has(d) ? -1 : 0) - (prefer[b]?.has(d) ? -1 : 0)));
     for (const p of cands) {
       assign[d] = p; mine[p].push(d);
-      dfs(i + 1, cost + (offMap[p]?.has(d) ? 1 : 0));
+      dfs(i + 1, cost + (offMap[p]?.has(d) ? 1000 : 0) + (prev2.has(p) && mine[p].length >= 2 ? 1 : 0));
       mine[p].pop(); delete assign[d];
       if (bestCost === 0) return;
     }
@@ -3131,6 +3136,7 @@ function executeAutoSchedule(year, month, daysInMonth, key, opts) {
     }
   }
   const bnd = getBoundary(year, month);            // R5/R6 across the month boundary
+  const prevWard2 = getPrevWard2(year, month);     // R15
   let consecLeft = off.has('R6') ? Infinity : allowConsec;   // back-to-back ER shifts we may still hand out (R6)
   const errEl = document.getElementById('schedule-error') || {style: {}};
   errEl.style.display = 'none';
@@ -3263,8 +3269,10 @@ function executeAutoSchedule(year, month, daysInMonth, key, opts) {
 
     // Exact search first (respects R5 always, and R1/R8/R9 unless the secretary gave them up).
     // If a rule combination is impossible, relax R9, then R8, and let the checker report what is violated.
-    const daysToAssign = candidateDays.slice(0, remainWardCount);
-    const base = {r1: !off.has('R1'), r8: !off.has('R8'), r9: !off.has('R9')};
+    // A Ward day on which no Ward doctor is available stays empty (the secretary draws lots for it) instead of spoiling the whole search
+    const daysToAssign = candidateDays.slice(0, remainWardCount)
+      .filter(d => off.has('R1') || !WARD_STAFF.every(n => offMap[n].has(d)));
+    const base = {r1: !off.has('R1'), r8: !off.has('R8'), r9: !off.has('R9'), prev2: off.has('R15') ? new Set() : new Set(prevWard2.names)};
     const tries = [base];
     if (base.r9) tries.push({...base, r9: false});
     if (base.r8) tries.push({...base, r8: false, r9: false});
@@ -3359,6 +3367,7 @@ function executeAutoSchedule(year, month, daysInMonth, key, opts) {
     traumaExpected: Object.keys(state.secretarySettings?.traumaPreset?.[key] || {}).map(Number),
     wanted: {Trauma: traumaSched, Ward: fixedWard, ER: fixedER},
     recent4: off.has('R14') ? {} : recent4,
+    prevWard2: off.has('R15') ? {names: []} : prevWard2,
   };
   const consecStart = consecLeft;
   const buildSched = es => {
@@ -3535,10 +3544,13 @@ function executeAutoSchedule(year, month, daysInMonth, key, opts) {
   showPage('schedule');
 
   const {emptyER, emptyWard, emptyTrauma, violations} = ev;
+  const restDays = [...new Set([...ev.restER, ...ev.restWard])].sort((a, b) => a - b);
+  const restLabel = restDays.map(d => `${month}/${d}`).join('、');
   const problems = emptyER.length || emptyWard.length || emptyTrauma.length || violations.length;
   if (!problems) {
     const gaveUp = off.size ? `（已放棄 ${[...off].join('、')}）` : '';
-    lockMonth(lockKey).then(() => showToast(`✅ 排班完成並已鎖定醫師填寫，所有規則均已滿足${gaveUp}`));
+    const restNote = restDays.length ? `；${restLabel} 全部醫師都預假，已留空班，請抽籤後手動指派` : '';
+    lockMonth(lockKey).then(() => showToast(`✅ 排班完成並已鎖定醫師填寫，所有規則均已滿足${gaveUp}${restNote}`));
     return;
   }
 
@@ -3591,6 +3603,7 @@ function executeAutoSchedule(year, month, daysInMonth, key, opts) {
     <div class="modal" style="max-width:560px;width:94vw">
       <div class="modal-header" style="background:var(--danger);color:#fff"><h3>⚠️ 排班完成，但有規則未能滿足</h3></div>
       <div class="modal-body" style="max-height:70vh;overflow:auto">
+        ${restDays.length ? `<div class="info-box" style="margin-bottom:12px;font-size:13px">📝 <strong>全部醫師都預假的日子（${restLabel}）</strong>：已留空班，請抽籤後在「排班管理」手動指派，不算排班錯誤。</div>` : ''}
         ${off.size ? `<div class="info-box" style="margin-bottom:12px;font-size:13px">已放棄的規則：${[...off].map(r => `<strong>${r}</strong> ${RULE_NAMES[r]}`).join('；')}</div>` : ''}
         ${lines.length ? `<div style="margin-bottom:6px;font-size:14px;font-weight:700">無法排出的日子</div>
           ${lines.map(l => `<div style="background:var(--surface2);border-left:4px solid var(--danger);padding:8px 12px;border-radius:4px;margin-bottom:6px;font-size:13px">${l}</div>`).join('')}` : ''}
