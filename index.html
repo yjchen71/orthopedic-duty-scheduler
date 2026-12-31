@@ -959,7 +959,7 @@ function buildNov2026Schedule() {
 // replies table: (month 'YYYY-MM', doctor_name) -> off_days[], prefer_days[]
 // Doctors (anonymous) write through the submit_reply RPC; the secretary signs in
 // with Supabase Auth and reads/writes tables directly (see supabase/schema.sql).
-const APP_VERSION = '2026-11-27-r14';
+const APP_VERSION = '2026-12-31-boundary';
 const sb = window.supabase.createClient(window.APP_CONFIG.SUPABASE_URL, window.APP_CONFIG.SUPABASE_ANON_KEY);
 let dbReplies = {};          // { name: { offDays, preferDays, submittedAt } }
 let _isSecretary = false;
@@ -2862,6 +2862,21 @@ function getRecent4(year, month) {
   return {labels, names};
 }
 
+// Month boundary: who worked on the last day of the previous month / the first day of the next one?
+// (so nobody ends up with back-to-back ER or Ward duty across two months). Same cut-off as R14.
+function getBoundary(year, month) {
+  const out = {prev: {}, next: {}, prevLabel: '', nextLabel: ''};
+  let py = year, pm = month - 1; if (pm < 1) { pm = 12; py--; }
+  let ny = year, nm = month + 1; if (nm > 12) { nm = 1; ny++; }
+  if (py * 100 + pm >= REF_START) {
+    const sc = state.schedule?.[`${py}-${pm}`], last = new Date(py, pm, 0).getDate();
+    if (sc?.[last]) { out.prev = {ER: sc[last].ER, Ward: sc[last].Ward}; out.prevLabel = `${pm}/${last}`; }
+  }
+  const sn = state.schedule?.[`${ny}-${nm}`];
+  if (sn?.[1] && ny * 100 + nm >= REF_START) { out.next = {ER: sn[1].ER, Ward: sn[1].Ward}; out.nextLabel = `${nm}/1`; }
+  return out;
+}
+
 // ─── Rules (numbers are shown to the secretary in the warning window) ───────
 const RULE_NAMES = {
   R1: '預假不排班',
@@ -2974,7 +2989,7 @@ function lowerTierForHoliday2(sched, movable, people, offMap, load, daysOf, isHo
 
 // Checks a finished schedule against the rules (skipping rules the secretary has given up).
 function evaluateRules(sched, c) {
-  const {year, month, daysInMonth, off, isHol, offOf, fixed, wardExpected, traumaExpected, names, wardStaff, wanted = {}, recent4 = {}} = c;
+  const {year, month, daysInMonth, off, isHol, offOf, fixed, wardExpected, traumaExpected, names, wardStaff, wanted = {}, recent4 = {}, boundary = {prev: {}, next: {}}} = c;
   const ev = {emptyER: [], emptyWard: [], emptyTrauma: [], violations: []};
   const dl = d => `${month}/${d}(${DOW[new Date(year, month - 1, d).getDay()]})`;
   for (let d = 1; d <= daysInMonth; d++) {
@@ -3005,7 +3020,14 @@ function evaluateRules(sched, c) {
 
   const r6 = [];
   for (let d = 1; d < daysInMonth; d++) { const a = sched[d]?.ER; if (a && a === sched[d + 1]?.ER) r6.push(`${dl(d)}～${dl(d + 1)} ${a}`); }
+  if (boundary.prev.ER && boundary.prev.ER === sched[1]?.ER) r6.push(`${boundary.prevLabel}～${month}/1 ${boundary.prev.ER}（跨月連續）`);
+  if (boundary.next.ER && boundary.next.ER === sched[daysInMonth]?.ER) r6.push(`${month}/${daysInMonth}～${boundary.nextLabel} ${boundary.next.ER}（跨月連續）`);
   add('R6', r6);
+  const r5 = [];
+  for (let d = 1; d < daysInMonth; d++) { const a = sched[d]?.Ward; if (a && a === sched[d + 1]?.Ward) r5.push(`${dl(d)}～${dl(d + 1)} ${a}`); }
+  if (boundary.prev.Ward && boundary.prev.Ward === sched[1]?.Ward) r5.push(`${boundary.prevLabel}～${month}/1 ${boundary.prev.Ward}（跨月連續）`);
+  if (boundary.next.Ward && boundary.next.Ward === sched[daysInMonth]?.Ward) r5.push(`${month}/${daysInMonth}～${boundary.nextLabel} ${boundary.next.Ward}（跨月連續）`);
+  add('R5', r5);
 
   const lo = month === 2 ? 2 : 3, hi = month === 2 ? 3 : 4;
   add('R7', names.filter(n => cnt('ER', n) < lo || cnt('ER', n) > hi).map(n => `${n}：ER ${cnt('ER', n)} 班（應為 ${lo}～${hi} 班）`));
@@ -3079,6 +3101,7 @@ function executeAutoSchedule(year, month, daysInMonth, key, opts) {
   const autoInputs = {wardRaw, wardDaysCount};
   const off = new Set(opts?.disabled || []);   // rules the secretary has chosen to give up
   const recent4 = getRecent4(year, month).names;   // R14: had 4 ER shifts in the previous two months
+  const bnd = getBoundary(year, month);            // R5/R6 across the month boundary
   let consecLeft = off.has('R6') ? Infinity : allowConsec;   // back-to-back ER shifts we may still hand out (R6)
   const errEl = document.getElementById('schedule-error') || {style: {}};
   errEl.style.display = 'none';
@@ -3181,6 +3204,9 @@ function executeAutoSchedule(year, month, daysInMonth, key, opts) {
       offMap[s.id] = new Set(getReplies()[s.id]?.offDays || []);
       preferMapW[s.id] = off.has('R12') ? new Set() : new Set(getReplies()[s.id]?.preferDays || []);
     });
+    // R5 across months: whoever had Ward on the previous month's last day cannot take day 1 (and the mirror image at month end)
+    if (bnd.prev.Ward && offMap[bnd.prev.Ward]) offMap[bnd.prev.Ward].add(1);
+    if (bnd.next.Ward && offMap[bnd.next.Ward]) offMap[bnd.next.Ward].add(daysInMonth);
 
     // Count ward shifts per person so far
     const wardCount = {};
@@ -3281,13 +3307,20 @@ function executeAutoSchedule(year, month, daysInMonth, key, opts) {
     offMap2[s.id] = new Set(getReplies()[s.id]?.offDays || []);
     preferMap[s.id] = off.has('R12') ? new Set() : new Set(getReplies()[s.id]?.preferDays || []);
   });
+  const offReal = {};                                           // the doctors' real pre-leave, for the R1 check
+  Object.keys(offMap2).forEach(n => { offReal[n] = new Set(offMap2[n]); });
+  if (!off.has('R6')) {                                         // R6 across months: same idea as for Ward
+    if (bnd.prev.ER && offMap2[bnd.prev.ER]) offMap2[bnd.prev.ER].add(1);
+    if (bnd.next.ER && offMap2[bnd.next.ER]) offMap2[bnd.next.ER].add(daysInMonth);
+  }
   const fixedSet = new Set();
   Object.keys(traumaSched).forEach(d => fixedSet.add(`Trauma:${d}`));
   Object.keys(wardSchedInput).forEach(d => fixedSet.add(`Ward:${d}`));
   Object.keys(fixedER).forEach(d => fixedSet.add(`ER:${d}`));
   const evalCtx = {
     year, month, daysInMonth, off, isHol, fixed: fixedSet, names: allIds, wardStaff: WARD_STAFF,
-    offOf: (n, d) => offMap2[n]?.has(d),
+    offOf: (n, d) => offReal[n]?.has(d),
+    boundary: bnd,
     wardExpected: state.secretarySettings?.wardPreset?.[key] || [],
     traumaExpected: Object.keys(state.secretarySettings?.traumaPreset?.[key] || {}).map(Number),
     wanted: {Trauma: traumaSched, Ward: fixedWard, ER: fixedER},
@@ -3483,7 +3516,7 @@ function executeAutoSchedule(year, month, daysInMonth, key, opts) {
   const wardDaysOf = n => Object.entries(sched).filter(([, v]) => v.Ward === n).map(([k]) => +k);
   const suggestions = [];
   emptyER.forEach(d => {
-    const c = allNames.filter(n => offMap2[n].has(d) && !erDaysOfPerson[n].includes(d - 1) && !erDaysOfPerson[n].includes(d + 1))
+    const c = allNames.filter(n => offReal[n].has(d) && !erDaysOfPerson[n].includes(d - 1) && !erDaysOfPerson[n].includes(d + 1))
       .sort((a, b) => erOf(a) - erOf(b)).slice(0, 3);
     suggestions.push(c.length
       ? `${dayLabel(d)} ER 空班：可請 ${c.map(n => `${n}（目前 ER ${erOf(n)} 班）`).join('、')} 釋出該日預假`
@@ -3510,11 +3543,11 @@ function executeAutoSchedule(year, month, daysInMonth, key, opts) {
   dropOptions.sort((a, b) => a.ee - b.ee || a.vv - b.vv);
   const shown = dropOptions.filter(o => o.better);
 
-  const emptyAllOff = emptyER.filter(d => allNames.every(n => offMap2[n].has(d)));
+  const emptyAllOff = emptyER.filter(d => allNames.every(n => offReal[n].has(d)));
   const emptyAdj = emptyER.filter(d => !emptyAllOff.includes(d));
   const lines = [];
   if (emptyAllOff.length) lines.push(`ER 空班（${emptyAllOff.length} 天，<u>全部醫師都預假</u>）：${emptyAllOff.join('、')} 日`);
-  if (emptyAdj.length)    lines.push(`ER 空班（${emptyAdj.length} 天，<u>其餘醫師因規則限制排不進</u>）：${emptyAdj.join('、')} 日`);
+  if (emptyAdj.length)    lines.push(`ER 空班（${emptyAdj.length} 天，<u>其餘醫師因規則限制排不進（連續值班／跨月連續等）</u>）：${emptyAdj.join('、')} 日`);
   if (emptyWard.length)   lines.push(`Ward 空班（${emptyWard.length} 天）：${emptyWard.join('、')} 日`);
   if (emptyTrauma.length) lines.push(`Trauma 空班（${emptyTrauma.length} 天）：${emptyTrauma.join('、')} 日`);
 
