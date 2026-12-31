@@ -959,7 +959,7 @@ function buildNov2026Schedule() {
 // replies table: (month 'YYYY-MM', doctor_name) -> off_days[], prefer_days[]
 // Doctors (anonymous) write through the submit_reply RPC; the secretary signs in
 // with Supabase Auth and reads/writes tables directly (see supabase/schema.sql).
-const APP_VERSION = '2026-12-31-r15';
+const APP_VERSION = '2026-12-31-prev3';
 const sb = window.supabase.createClient(window.APP_CONFIG.SUPABASE_URL, window.APP_CONFIG.SUPABASE_ANON_KEY);
 let dbReplies = {};          // { name: { offDays, preferDays, submittedAt } }
 let _isSecretary = false;
@@ -1469,6 +1469,30 @@ function renderReplies() {
     if (wardNames.length && w === 0) wardBlocked.push(d);
   }
   const dlab = d => `${cm}/${d}(${DOW[new Date(cy, cm - 1, d).getDay()]})`;
+  // Who worked in the last 3 days of the previous month? (from the saved schedule; nothing before REF_START is used)
+  const prevBlock = (() => {
+    let py = cy, pm = cm - 1; if (pm < 1) { pm = 12; py--; }
+    const pLast = new Date(py, pm, 0).getDate();
+    const sc = (py * 100 + pm >= REF_START) ? state.schedule?.[`${py}-${pm}`] : null;
+    const man = state.secretarySettings?.prevLast?.[`${cy}-${cm}`];
+    const rows = [pLast - 2, pLast - 1, pLast].map(d => {
+      const x = sc?.[d] || {};
+      const isLast = d === pLast;
+      const er = x.ER || (isLast && man ? (man.ER || man.Ward) : '') || '';
+      const wd = x.Ward || (isLast && man ? man.Ward : '') || '';
+      return `<tr><td style="white-space:nowrap">${pm}/${d}(${DOW[new Date(py, pm - 1, d).getDay()]})</td>
+        <td>${er || '<span style="color:var(--fg3)">—</span>'}</td><td>${wd || '<span style="color:var(--fg3)">—</span>'}</td><td>${x.Trauma || '<span style="color:var(--fg3)">—</span>'}</td></tr>`;
+    }).join('');
+    const note = sc ? `取自 ${py}/${String(pm).padStart(2, '0')} 已儲存的班表。` :
+      (py * 100 + pm < REF_START ? `${py}/${String(pm).padStart(2, '0')} 以前的班表不列入參考${man ? '；最後一天為排班時手動填寫的值班者' : '，最後一天的值班者可在「自動排班」對話框手動填寫'}。`
+                                 : `${py}/${String(pm).padStart(2, '0')} 還沒有儲存的班表。`);
+    return `<div style="margin-top:14px;max-width:520px">
+      <div style="font-size:13px;font-weight:700;margin-bottom:6px">🗓 前一個月最後 3 天的值班人員（${pm}/${pLast - 2}～${pm}/${pLast}）</div>
+      <div class="table-wrap"><table style="font-size:13px">
+        <thead><tr><th>日期</th><th>ER</th><th>Ward</th><th>Trauma</th></tr></thead><tbody>${rows}</tbody></table></div>
+      <div style="font-size:11px;color:var(--fg3);margin-top:4px">${note}本月 1 號會避開連續值班（R5／R6）。</div>
+    </div>`;
+  })();
   const calCells = Array.from({length: new Date(cy, cm - 1, 1).getDay()}, () => '<div></div>').join('') +
     Array.from({length: cDays}, (_, i) => {
       const d = i + 1, {e, w} = availByDay[d];
@@ -1492,6 +1516,7 @@ function renderReplies() {
           </div>
         </div>
         <div style="font-size:12px;color:var(--fg3);margin-top:10px">每格下方：ER 可值班人數・Ward 可值班人數（尚未回覆的醫師視為可值班）。紅色＝ER 無人可值；紫色＝Ward 無人可值。</div>
+        ${prevBlock}
       </div>
     </div>`;
   el.innerHTML = `
